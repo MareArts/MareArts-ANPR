@@ -163,7 +163,7 @@ async def receive_webhook(token: str, request: Request):
         "scan_mode": "scan"
     }
     """
-    if not hmac.compare_digest(token, WEBHOOK_TOKEN):
+    if not hmac.compare_digest(token.encode(), WEBHOOK_TOKEN.encode()):
         return PlainTextResponse("Not Found", status_code=404)
     try:
         declared = int(request.headers.get("content-length") or 0)
@@ -349,7 +349,7 @@ def forward_to_slack(metadata, image_path=None):
         requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=5)
         print("  -> Forwarded to Slack")
     except Exception as e:
-        print(f"  -> Slack error: {e}")
+        print(f"  -> Slack error: {type(e).__name__}")   # the message can hold the URL
 
 
 def forward_to_telegram(metadata, image_path=None):
@@ -385,7 +385,7 @@ def forward_to_telegram(metadata, image_path=None):
             )
         print("  -> Forwarded to Telegram")
     except Exception as e:
-        print(f"  -> Telegram error: {e}")
+        print(f"  -> Telegram error: {type(e).__name__}")   # the message can hold the bot token
 
 
 # ============================================================================
@@ -428,4 +428,5 @@ if __name__ == "__main__":
     print(f"      -F 'payload_json={{\"plate\":{{\"number\":\"TEST-123\"}}}}'")
     print("\n" + "=" * 60)
 
-    uvicorn.run(app, host=HOST, port=port)
+    # access_log=False: the request line holds the token
+    uvicorn.run(app, host=HOST, port=port, access_log=False)
