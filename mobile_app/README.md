@@ -201,10 +201,10 @@ Receiver example: [`webhook_receiver.py`](https://github.com/MareArts/MareArts-A
 
 ```bash
 pip install fastapi uvicorn python-multipart
-python webhook_receiver.py
+WEBHOOK_TOKEN="$(python -c 'import secrets;print(secrets.token_urlsafe(24))')" python webhook_receiver.py
 ```
 
-Runs on port 9000. Set `http://YOUR_IP:9000/webhook` in the app. Saves JSON to `received_plates/`; saves the image only when the request includes a file. Optional Slack / Telegram forward.
+It listens on `127.0.0.1:9000` only. The app sends to `https://` addresses only, so put an https tunnel or reverse proxy in front (Cloudflare Tunnel, ngrok, or Caddy/nginx with a certificate) and set `https://YOUR_DOMAIN/webhook/<WEBHOOK_TOKEN>` in the app. The token in the path is the shared secret: set `WEBHOOK_TOKEN` to a long random string (without it one is printed at start), keep it out of screenshots, and never open port 9000 to the internet. Saves JSON to `received_plates/`; saves the photo only when it is a real JPEG or PNG (10 MB cap). Optional Slack / Telegram forward.
 
 Overstay detections keep `rule.status` and add `overstay` / `stay_seconds` only on those rows.
 

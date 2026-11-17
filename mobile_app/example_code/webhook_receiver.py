@@ -13,24 +13,32 @@ Requirements:
     pip install fastapi uvicorn python-multipart
 
 Run:
-    python webhook_receiver.py
+    WEBHOOK_TOKEN=<a long random string> python webhook_receiver.py
 
-    Then set this URL in MareArts ANPR Mobile App:
-        http://YOUR_SERVER_IP:9000/webhook
+    It listens on 127.0.0.1:9000 only. The app sends to https:// addresses only, so put an https tunnel or
+    reverse proxy in front of it (for example Cloudflare Tunnel, ngrok, or Caddy/nginx with a certificate)
+    and set this URL in MareArts ANPR Mobile App:
+        https://YOUR_DOMAIN/webhook/<WEBHOOK_TOKEN>
 
-Test:
-    curl -X POST http://localhost:9000/webhook \
+    The token in the path is the shared secret: requests without it get 404. Keep it out of logs and
+    screenshots, and change it if it leaks. Without WEBHOOK_TOKEN a new random one is printed at start.
+
+Test (on the same computer):
+    curl -X POST http://127.0.0.1:9000/webhook/<WEBHOOK_TOKEN> \
       -F "file=@plate.jpg" \
       -F 'payload_json={"source":"marearts_anpr","event":"plate_detected","plate":{"number":"ABC-123","detection_confidence":0.95,"ocr_confidence":0.99}}'
 """
 
+import hmac
 import json
 import os
+import re
+import secrets
 from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, UploadFile, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 # ============================================================================
@@ -39,6 +47,18 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 # Where to save received JSON (always) and images (when present)
 SAVE_DIR = "received_plates"
+
+# The shared secret in the URL path (/webhook/<token>). Set WEBHOOK_TOKEN so it stays the same across restarts.
+WEBHOOK_TOKEN = os.environ.get("WEBHOOK_TOKEN") or secrets.token_urlsafe(24)
+
+# Listen on this computer only; the https tunnel or reverse proxy forwards to it. Use 0.0.0.0 only on a network
+# you trust, and never open port 9000 to the internet directly.
+HOST = os.environ.get("WEBHOOK_HOST", "127.0.0.1")
+PORT = int(os.environ.get("WEBHOOK_PORT", "9000"))
+
+# Largest request accepted (one photo plus its JSON), and print the raw payloads only when debugging.
+MAX_BYTES = 10 * 1024 * 1024
+DEBUG = os.environ.get("WEBHOOK_DEBUG") == "1"
 
 # Optional: Forward to Slack (set your Slack webhook URL or leave empty)
 SLACK_WEBHOOK_URL = ""  # e.g. "https://hooks.slack.com/services/T.../B.../xxx"
@@ -64,8 +84,53 @@ def round_floats(obj, precision=4):
     return obj
 
 
-@app.post("/webhook")
-async def receive_webhook(request: Request):
+def extract_detection(metadata):
+    """Plate, confidence, time, GPS. App sends plate_number + gps; nested plate/location still accepted."""
+    plate = metadata.get("plate") if isinstance(metadata.get("plate"), dict) else {}
+    loc = metadata.get("location") if isinstance(metadata.get("location"), dict) else {}
+    if not loc:
+        loc = metadata.get("gps") if isinstance(metadata.get("gps"), dict) else {}
+    return {
+        "number": (
+            plate.get("number")
+            or metadata.get("plateNumber")
+            or metadata.get("plate_number")
+            or "unknown"
+        ),
+        "det_conf": (
+            plate.get("detection_confidence")
+            or metadata.get("detectionConfidence")
+            or metadata.get("detection_confidence")
+            or 0
+        ),
+        "ocr_conf": (
+            plate.get("ocr_confidence")
+            or metadata.get("ocrConfidence")
+            or metadata.get("ocr_confidence")
+            or 0
+        ),
+        "timestamp": metadata.get("timestamp") or datetime.now().isoformat(),
+        "lat": loc.get("latitude"),
+        "lon": loc.get("longitude"),
+    }
+
+
+def image_extension(data: bytes):
+    """.jpg or .png from the file's own bytes; None for anything else (the sender's file name is not trusted)."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    return None
+
+
+def debug(text):
+    if DEBUG:
+        print(text)
+
+
+@app.post("/webhook/{token}")
+async def receive_webhook(token: str, request: Request):
     """
     Receive plate detection from MareArts ANPR Mobile App.
 
@@ -98,6 +163,15 @@ async def receive_webhook(request: Request):
         "scan_mode": "scan"
     }
     """
+    if not hmac.compare_digest(token, WEBHOOK_TOKEN):
+        return PlainTextResponse("Not Found", status_code=404)
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    if declared > MAX_BYTES:
+        return PlainTextResponse("Too large", status_code=413)
+
     content_type = request.headers.get("content-type", "")
     metadata = {}
     file_data = None
@@ -105,10 +179,13 @@ async def receive_webhook(request: Request):
 
     if "multipart/form-data" in content_type:
         # Parse multipart form
-        form = await request.form()
+        try:
+            form = await request.form(max_files=1, max_fields=20)
+        except TypeError:   # an older Starlette without the limits
+            form = await request.form()
 
         # Debug: show all received field names
-        print(f"\n  [DEBUG] Multipart fields: {list(form.keys())}")
+        debug(f"\n  [DEBUG] Multipart fields: {list(form.keys())}")
 
         # Get image file (try common field names, including files[0])
         for field_name in form.keys():
@@ -116,7 +193,7 @@ async def receive_webhook(request: Request):
             if hasattr(upload, "read"):
                 file_data = await upload.read()
                 file_name = getattr(upload, "filename", "plate.jpg") or "plate.jpg"
-                print(f"  [DEBUG] Image field: '{field_name}', size: {len(file_data)} bytes, name: {file_name}")
+                debug(f"  [DEBUG] Image field: '{field_name}', size: {len(file_data)} bytes, name: {file_name}")
                 break
 
         # Get metadata JSON (try multiple field names, in priority order)
@@ -126,7 +203,7 @@ async def receive_webhook(request: Request):
                 if hasattr(val, "read"):
                     continue  # skip file fields
                 raw = val if isinstance(val, str) else str(val)
-                print(f"  [DEBUG] JSON field: '{field_name}', value: {raw[:300]}")
+                debug(f"  [DEBUG] JSON field: '{field_name}', value: {raw[:300]}")
                 try:
                     parsed = json.loads(raw)
                     # Handle Discord wrapper: {"content": "{\"plateNumber\":...}"}
@@ -135,7 +212,7 @@ async def receive_webhook(request: Request):
                         if isinstance(inner, str):
                             try:
                                 metadata = json.loads(inner)
-                                print(f"  [DEBUG] Unwrapped Discord content -> keys: {list(metadata.keys())}")
+                                debug(f"  [DEBUG] Unwrapped Discord content -> keys: {list(metadata.keys())}")
                             except json.JSONDecodeError:
                                 metadata = parsed
                         else:
@@ -157,12 +234,12 @@ async def receive_webhook(request: Request):
                         metadata[key] = json.loads(raw)
                     except (json.JSONDecodeError, TypeError):
                         metadata[key] = raw
-            print(f"  [DEBUG] Collected fields as metadata: {json.dumps(metadata, default=str)[:300]}")
+            debug(f"  [DEBUG] Collected fields as metadata: {json.dumps(metadata, default=str)[:300]}")
 
     elif "application/json" in content_type:
         # Direct JSON body
         body = await request.body()
-        print(f"\n  [DEBUG] JSON body: {body.decode()[:300]}")
+        debug(f"\n  [DEBUG] JSON body: {body.decode()[:300]}")
         try:
             metadata = json.loads(body)
         except json.JSONDecodeError:
@@ -170,39 +247,19 @@ async def receive_webhook(request: Request):
     else:
         # Try to read as raw body
         body = await request.body()
-        print(f"\n  [DEBUG] Raw body ({content_type}): {body[:300]}")
+        debug(f"\n  [DEBUG] Raw body ({content_type}): {body[:300]}")
         try:
             metadata = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError):
             metadata = {}
 
-    # Extract fields - support BOTH old (flat) and new (nested) format
-    # New format: plate.number, plate.detection_confidence
-    # Old format: plateNumber, detectionConfidence
-    plate_number = (
-        metadata.get("plate", {}).get("number")
-        or metadata.get("plateNumber")
-        or metadata.get("plate_number")
-        or "unknown"
-    )
-    det_conf = (
-        metadata.get("plate", {}).get("detection_confidence")
-        or metadata.get("detectionConfidence")
-        or metadata.get("detection_confidence")
-        or 0
-    )
-    ocr_conf = (
-        metadata.get("plate", {}).get("ocr_confidence")
-        or metadata.get("ocrConfidence")
-        or metadata.get("ocr_confidence")
-        or 0
-    )
-    timestamp = metadata.get("timestamp", datetime.now().isoformat())
-
-    # GPS - support both formats
-    loc = metadata.get("location") or metadata.get("gps") or {}
-    lat = loc.get("latitude")
-    lon = loc.get("longitude")
+    det = extract_detection(metadata)
+    plate_number = det["number"]
+    det_conf = det["det_conf"]
+    ocr_conf = det["ocr_conf"]
+    timestamp = det["timestamp"]
+    lat = det["lat"]
+    lon = det["lon"]
 
     # Print to console
     print(f"\n{'='*50}")
@@ -215,13 +272,17 @@ async def receive_webhook(request: Request):
 
     save_dir = Path(SAVE_DIR)
     save_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_plate = plate_number.replace("/", "_").replace("\\", "_").replace(" ", "_")
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    safe_plate = re.sub(r"[^A-Za-z0-9-]", "_", str(plate_number))[:32] or "plate"
     stem = f"{safe_plate}_{ts}"
 
     saved_path = None
-    if file_data and len(file_data) > 0:
-        ext = Path(file_name).suffix or ".jpg"
+    if file_data and len(file_data) > MAX_BYTES:
+        return PlainTextResponse("Too large", status_code=413)
+    ext = image_extension(file_data) if file_data else None
+    if file_data and ext is None:
+        print("  Not saved: the file is not a JPEG or PNG")
+    if ext:
         saved_path = save_dir / f"{stem}{ext}"
         with open(saved_path, "wb") as f:
             f.write(file_data)
@@ -275,16 +336,15 @@ def forward_to_slack(metadata, image_path=None):
     try:
         import requests
 
-        plate = metadata.get("plate", {})
-        loc = metadata.get("location", {})
+        det = extract_detection(metadata)
         text = (
-            f"*Plate Detected: {plate.get('number', '?')}*\n"
-            f"Detection: {plate.get('detection_confidence', 0):.2f} | "
-            f"OCR: {plate.get('ocr_confidence', 0):.2f}\n"
-            f"Time: {metadata.get('timestamp', '?')}"
+            f"*Plate Detected: {det['number']}*\n"
+            f"Detection: {det['det_conf']:.2f} | "
+            f"OCR: {det['ocr_conf']:.2f}\n"
+            f"Time: {det['timestamp']}"
         )
-        if loc.get("latitude"):
-            text += f"\nGPS: {loc['latitude']:.4f}, {loc['longitude']:.4f}"
+        if det["lat"] and det["lon"]:
+            text += f"\nGPS: {det['lat']:.4f}, {det['lon']:.4f}"
 
         requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=5)
         print("  -> Forwarded to Slack")
@@ -297,16 +357,15 @@ def forward_to_telegram(metadata, image_path=None):
     try:
         import requests
 
-        plate = metadata.get("plate", {})
-        loc = metadata.get("location", {})
+        det = extract_detection(metadata)
         text = (
-            f"Plate: {plate.get('number', '?')}\n"
-            f"Det: {plate.get('detection_confidence', 0):.2f} | "
-            f"OCR: {plate.get('ocr_confidence', 0):.2f}\n"
-            f"Time: {metadata.get('timestamp', '?')}"
+            f"Plate: {det['number']}\n"
+            f"Det: {det['det_conf']:.2f} | "
+            f"OCR: {det['ocr_conf']:.2f}\n"
+            f"Time: {det['timestamp']}"
         )
-        if loc.get("latitude"):
-            text += f"\nGPS: {loc['latitude']:.4f}, {loc['longitude']:.4f}"
+        if det["lat"] and det["lon"]:
+            text += f"\nGPS: {det['lat']:.4f}, {det['lon']:.4f}"
 
         url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
@@ -349,26 +408,24 @@ def get_local_ip():
 if __name__ == "__main__":
     import uvicorn
 
-    local_ip = get_local_ip()
-    port = 9000
+    port = PORT
 
     print("\n" + "=" * 60)
     print("  MareArts ANPR Webhook Receiver")
     print("=" * 60)
-    print(f"\n  Local IP:  {local_ip}")
-    print(f"  Port:      {port}")
-    print(f"  Endpoint:  POST http://{local_ip}:{port}/webhook")
+    print(f"\n  Listening: {HOST}:{port}")
+    print(f"  Endpoint:  POST /webhook/<token>   (token: {'from WEBHOOK_TOKEN' if os.environ.get('WEBHOOK_TOKEN') else WEBHOOK_TOKEN})")
     print(f"  Save dir:  {SAVE_DIR}/")
     if SLACK_WEBHOOK_URL:
         print(f"  Slack:     enabled")
     if TELEGRAM_BOT_TOKEN:
         print(f"  Telegram:  enabled")
-    print(f"\n  Set this URL in MareArts ANPR Mobile App:")
-    print(f"    http://{local_ip}:{port}/webhook")
-    print(f"\n  Test:")
-    print(f'    curl -X POST http://{local_ip}:{port}/webhook \\')
+    print(f"\n  Put an https tunnel or reverse proxy in front, then set in MareArts ANPR Mobile App:")
+    print(f"    https://YOUR_DOMAIN/webhook/<token>")
+    print(f"\n  Test (this computer):")
+    print(f'    curl -X POST http://127.0.0.1:{port}/webhook/<token> \\')
     print(f'      -F "file=@plate.jpg" \\')
     print(f"      -F 'payload_json={{\"plate\":{{\"number\":\"TEST-123\"}}}}'")
     print("\n" + "=" * 60)
 
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host=HOST, port=port)
